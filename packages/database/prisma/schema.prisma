@@ -1,0 +1,825 @@
+// OmniSchool v2 — single source of truth for the data model.
+//
+// Tenant model: every business entity carries a `schoolId` FK. The API enforces
+// row-level scoping in the TenantGuard before queries even reach Prisma.
+//
+// Naming: PascalCase for models, camelCase for fields. DB tables use the
+// `@@map("snake_case")` directive so SQL stays idiomatic.
+
+generator client {
+  provider = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [pg_trgm, postgis(map: "postgis", schema: "public")]
+}
+
+// =============================================================================
+// AUTH + TENANCY
+// =============================================================================
+
+model School {
+  id           String   @id @default(cuid())
+  name         String
+  slug         String   @unique
+  country      String   @default("IN")
+  currency     String   @default("INR")
+  timezone     String   @default("Asia/Kolkata")
+  defaultBoard Curriculum @default(CBSE)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  users         User[]
+  students      Student[]
+  gradebooks    Gradebook[]
+  vehicles      Vehicle[]
+  busStops      BusStop[]
+  routes        Route[]
+  doubts        Doubt[]
+  lessonPlans   LessonPlan[]
+  courseGraphs  CourseGraph[]
+  admissionLeads AdmissionLead[]
+
+  @@map("schools")
+}
+
+model User {
+  id              String   @id @default(cuid())
+  schoolId        String
+  email           String   @unique
+  phone           String?  @unique
+  fullName        String
+  avatarUrl       String?
+  passwordHash    String?
+  isActive        Boolean  @default(true)
+  language        String   @default("en")
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  lastLoginAt     DateTime?
+
+  school          School   @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  roles           UserRole[]
+  refreshTokens   RefreshToken[]
+  deviceTokens    FcmDeviceToken[]
+  guardianLinks   StudentGuardian[]
+  doubtsAsked     Doubt[]      @relation("DoubtAuthor")
+  doubtResponses  DoubtResponse[]
+  leadsOwned      AdmissionLead[]
+  notifications   Notification[]
+  ownedLessons    LessonPlan[]   @relation("LessonInstructor")
+  studentRecord   Student?
+
+  @@index([schoolId])
+  @@map("users")
+}
+
+enum Role {
+  SUPER_ADMIN
+  SCHOOL_ADMIN
+  ACADEMIC_HEAD
+  ADMISSION_COUNSELLOR
+  TRANSPORT_MANAGER
+  INSTRUCTOR
+  PARENT
+  STUDENT
+}
+
+model UserRole {
+  id      String @id @default(cuid())
+  userId  String
+  role    Role
+  user    User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, role])
+  @@map("user_roles")
+}
+
+model RefreshToken {
+  id        String   @id @default(cuid())
+  userId    String
+  tokenHash String   @unique
+  scopes    String[]
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime @default(now())
+  userAgent String?
+  ipAddress String?
+
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+enum DevicePlatform {
+  ANDROID
+  IOS
+  WEB
+}
+
+model FcmDeviceToken {
+  id         String         @id @default(cuid())
+  userId     String
+  token      String
+  platform   DevicePlatform
+  appVersion String?
+  isActive   Boolean        @default(true)
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+
+  user       User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, token])
+  @@map("fcm_device_tokens")
+}
+
+// =============================================================================
+// STUDENTS + GUARDIANS
+// =============================================================================
+
+model Student {
+  id              String   @id @default(cuid())
+  schoolId        String
+  userId          String?  @unique
+  studentNumber   String
+  fullName        String
+  dateOfBirth     DateTime?
+  gender          String?
+  bloodGroup      String?
+  joinedAt        DateTime @default(now())
+  graduatedAt     DateTime?
+  imageUrl        String?
+  metadata        Json?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  school          School           @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  user            User?            @relation(fields: [userId], references: [id], onDelete: SetNull)
+  guardians       StudentGuardian[]
+  enrollments     Enrollment[]
+  gradebooks      Gradebook[]
+  attendances     Attendance[]
+  feeInvoices     FeeInvoice[]
+  doubts          Doubt[]
+  busSubscription BusSubscription[]
+
+  @@unique([schoolId, studentNumber])
+  @@index([schoolId])
+  @@map("students")
+}
+
+model StudentGuardian {
+  id          String   @id @default(cuid())
+  studentId   String
+  userId      String
+  relation    String
+  isPrimary   Boolean  @default(false)
+
+  student     Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([studentId, userId])
+  @@map("student_guardians")
+}
+
+// =============================================================================
+// COURSES + ENROLLMENT (referenced by gradebook + course graph)
+// =============================================================================
+
+enum Curriculum {
+  CBSE
+  ICSE
+  IB
+  IGCSE
+  STATE
+}
+
+model Course {
+  id            String   @id @default(cuid())
+  schoolId      String
+  code          String
+  name          String
+  curriculum    Curriculum @default(CBSE)
+  credits       Float    @default(1)
+  isElective    Boolean  @default(false)
+  description   String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  enrollments   Enrollment[]
+  gradebooks    Gradebook[]
+  lessonPlans   LessonPlan[]
+  doubts        Doubt[]
+  graphNode     CourseGraph?
+  prereqOf      CoursePrerequisite[] @relation("CoursePrereqOf")
+  prereqTo      CoursePrerequisite[] @relation("CoursePrereqTo")
+
+  @@unique([schoolId, code])
+  @@index([schoolId])
+  @@map("courses")
+}
+
+model AcademicTerm {
+  id           String   @id @default(cuid())
+  schoolId     String
+  name         String
+  academicYear String
+  startsOn     DateTime
+  endsOn       DateTime
+  isCurrent    Boolean  @default(false)
+
+  enrollments  Enrollment[]
+  gradebooks   Gradebook[]
+
+  @@unique([schoolId, name, academicYear])
+  @@map("academic_terms")
+}
+
+model Enrollment {
+  id          String   @id @default(cuid())
+  studentId   String
+  courseId    String
+  termId      String
+  enrolledAt  DateTime @default(now())
+  status      String   @default("active")
+
+  student     Student      @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  course      Course       @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  term        AcademicTerm @relation(fields: [termId], references: [id], onDelete: Cascade)
+
+  @@unique([studentId, courseId, termId])
+  @@map("enrollments")
+}
+
+// =============================================================================
+// ADVANCED GRADEBOOK
+// =============================================================================
+
+enum GradebookStatus {
+  DRAFT
+  SUBMITTED
+  PUBLISHED
+}
+
+model Gradebook {
+  id           String   @id @default(cuid())
+  schoolId     String
+  studentId    String
+  courseId     String
+  termId       String
+  curriculum   Curriculum
+  rawMarks     Float
+  maxMarks     Float
+  weightage    Float    @default(100)
+  percentage   Float
+  gradeLetter  String?
+  gradePoint   Float?
+  ibBand       Int?
+  components   Json?
+  remarks      String?
+  status       GradebookStatus @default(DRAFT)
+  evaluatorId  String?
+  publishedAt  DateTime?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  school       School       @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  student      Student      @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  course       Course       @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  term         AcademicTerm @relation(fields: [termId], references: [id], onDelete: Cascade)
+
+  @@unique([studentId, courseId, termId])
+  @@index([schoolId])
+  @@index([status])
+  @@map("gradebooks")
+}
+
+// =============================================================================
+// ATTENDANCE + FEES (lightweight; full modules ported later)
+// =============================================================================
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  LATE
+  EXCUSED
+}
+
+model Attendance {
+  id         String           @id @default(cuid())
+  studentId  String
+  date       DateTime         @db.Date
+  status     AttendanceStatus
+  note       String?
+  markedById String?
+  createdAt  DateTime         @default(now())
+
+  student    Student          @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@unique([studentId, date])
+  @@index([date])
+  @@map("attendance")
+}
+
+enum FeeStatus {
+  PENDING
+  PAID
+  OVERDUE
+  CANCELLED
+}
+
+model FeeInvoice {
+  id              String    @id @default(cuid())
+  studentId       String
+  amount          Decimal   @db.Decimal(12, 2)
+  outstanding     Decimal   @db.Decimal(12, 2)
+  dueDate         DateTime
+  description     String?
+  status          FeeStatus @default(PENDING)
+  paidAt          DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  student         Student   @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@index([studentId])
+  @@index([status])
+  @@map("fee_invoices")
+}
+
+// =============================================================================
+// TRANSPORT — vehicles, routes, GPS pings, geofence alerts
+// =============================================================================
+
+model Vehicle {
+  id           String   @id @default(cuid())
+  schoolId     String
+  registration String
+  capacity     Int      @default(40)
+  make         String?
+  model        String?
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  school       School   @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  trips        Trip[]
+  pings        GpsPing[]
+  subscriptions BusSubscription[]
+
+  @@unique([schoolId, registration])
+  @@map("vehicles")
+}
+
+model BusStop {
+  id        String   @id @default(cuid())
+  schoolId  String
+  name      String
+  latitude  Float
+  longitude Float
+  notes     String?
+
+  school    School   @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  routeStops RouteStop[]
+
+  @@index([schoolId])
+  @@map("bus_stops")
+}
+
+model Route {
+  id        String   @id @default(cuid())
+  schoolId  String
+  name      String
+  isActive  Boolean  @default(true)
+
+  school    School   @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  stops     RouteStop[]
+  trips     Trip[]
+
+  @@unique([schoolId, name])
+  @@map("routes")
+}
+
+model RouteStop {
+  id        String   @id @default(cuid())
+  routeId   String
+  stopId    String
+  sequence  Int
+
+  route     Route    @relation(fields: [routeId], references: [id], onDelete: Cascade)
+  stop      BusStop  @relation(fields: [stopId], references: [id], onDelete: Cascade)
+
+  @@unique([routeId, sequence])
+  @@map("route_stops")
+}
+
+enum TripPhase {
+  PICKUP
+  DROP
+  IDLE
+  MAINTENANCE
+}
+
+model Trip {
+  id         String   @id @default(cuid())
+  vehicleId  String
+  routeId    String
+  driverId   String?
+  phase      TripPhase @default(PICKUP)
+  startedAt  DateTime  @default(now())
+  endedAt    DateTime?
+
+  vehicle    Vehicle  @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+  route      Route    @relation(fields: [routeId], references: [id], onDelete: Cascade)
+  pings      GpsPing[]
+
+  @@index([vehicleId, startedAt])
+  @@map("trips")
+}
+
+enum AlertKind {
+  APPROACHING_STOP
+  GEOFENCE_EXIT
+  OVERSPEED
+  IDLE_TOO_LONG
+  DEVICE_OFFLINE
+}
+
+model GpsPing {
+  id                 String   @id @default(cuid())
+  vehicleId          String
+  tripId             String?
+  pingedAt           DateTime
+  latitude           Float
+  longitude          Float
+  speedKmph          Float    @default(0)
+  headingDeg         Float?
+  accuracyM          Float?
+  batteryPct         Float?
+  ignitionOn         Boolean  @default(true)
+  isStale            Boolean  @default(false)
+  proximityStopId    String?
+  proximityDistanceM Float?
+  alertKind          AlertKind?
+  alertDispatched    Boolean  @default(false)
+  createdAt          DateTime @default(now())
+
+  vehicle            Vehicle  @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+  trip               Trip?    @relation(fields: [tripId], references: [id], onDelete: SetNull)
+
+  @@index([vehicleId, pingedAt(sort: Desc)])
+  @@index([tripId])
+  @@map("gps_pings")
+}
+
+model BusSubscription {
+  id           String   @id @default(cuid())
+  studentId    String
+  vehicleId    String
+  isActive     Boolean  @default(true)
+
+  student      Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  vehicle      Vehicle  @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+
+  @@unique([studentId, vehicleId])
+  @@map("bus_subscriptions")
+}
+
+// =============================================================================
+// DOUBT REGISTRY
+// =============================================================================
+
+enum DoubtStatus {
+  OPEN
+  IN_REVIEW
+  ANSWERED
+  CLOSED
+  ESCALATED
+}
+
+enum DoubtPriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+model Doubt {
+  id              String        @id @default(cuid())
+  schoolId        String
+  studentId       String
+  authorUserId    String
+  classGroupId    String?
+  courseId        String?
+  topic           String?
+  question        String
+  attachmentUrl   String?
+  attachmentKind  String?
+  isAnonymous     Boolean       @default(false)
+  status          DoubtStatus   @default(OPEN)
+  priority        DoubtPriority @default(MEDIUM)
+  upvoteCount     Int           @default(0)
+  isPinned        Boolean       @default(false)
+  acceptedAnswer  String?
+  resolvedById    String?
+  resolvedAt      DateTime?
+  firstResponseAt DateTime?
+  tags            String[]
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  school          School        @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  student         Student       @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  author          User          @relation("DoubtAuthor", fields: [authorUserId], references: [id], onDelete: Cascade)
+  course          Course?       @relation(fields: [courseId], references: [id], onDelete: SetNull)
+  responses       DoubtResponse[]
+
+  @@index([schoolId, status])
+  @@index([classGroupId])
+  @@map("doubts")
+}
+
+model DoubtResponse {
+  id              String   @id @default(cuid())
+  doubtId         String
+  responderId     String
+  body            String
+  attachmentUrl   String?
+  isInstructor    Boolean  @default(false)
+  isAcceptedAnswer Boolean @default(false)
+  createdAt       DateTime @default(now())
+
+  doubt           Doubt    @relation(fields: [doubtId], references: [id], onDelete: Cascade)
+  responder       User     @relation(fields: [responderId], references: [id], onDelete: Cascade)
+
+  @@index([doubtId])
+  @@map("doubt_responses")
+}
+
+// =============================================================================
+// EDUAI LESSON PLANNER
+// =============================================================================
+
+enum LessonStatus {
+  DRAFT
+  QUEUED
+  GENERATING
+  GENERATED
+  APPROVED
+  PUBLISHED
+  FAILED
+}
+
+enum AiProvider {
+  ANTHROPIC
+  OPENAI
+  GEMINI
+}
+
+model LessonPlan {
+  id               String       @id @default(cuid())
+  schoolId         String
+  instructorId     String
+  courseId         String
+  title            String
+  topic            String
+  subtopics        String?
+  gradeLevel       String
+  curriculum       Curriculum   @default(CBSE)
+  durationMinutes  Int          @default(45)
+  learningObjectives String?
+  prerequisites    String?
+  language         String       @default("English")
+  tone             String       @default("Friendly")
+  modelProvider    AiProvider   @default(ANTHROPIC)
+  modelName        String       @default("claude-opus-4-7")
+  temperature      Float        @default(0.4)
+  promptSeed       String?
+  includeAssessment Boolean     @default(true)
+  includeHomework  Boolean      @default(true)
+  status           LessonStatus @default(DRAFT)
+  planMarkdown     String?
+  planJson         Json?
+  tokenUsage       Json?
+  generatedAt      DateTime?
+  lastError        String?
+  isPublished      Boolean      @default(false)
+  sharedWithStudents Boolean    @default(false)
+  schemaVersion    Int          @default(1)
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  school           School       @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  instructor       User         @relation("LessonInstructor", fields: [instructorId], references: [id], onDelete: Cascade)
+  course           Course       @relation(fields: [courseId], references: [id], onDelete: Cascade)
+
+  @@index([schoolId, status])
+  @@map("lesson_plans")
+}
+
+// =============================================================================
+// COURSE DEPENDENCY GRAPH
+// =============================================================================
+
+model CourseGraph {
+  id            String   @id @default(cuid())
+  schoolId      String
+  courseId      String   @unique
+  isActive      Boolean  @default(true)
+  allowOverride Boolean  @default(false)
+  notes         String?
+
+  school        School   @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  course        Course   @relation(fields: [courseId], references: [id], onDelete: Cascade)
+
+  @@map("course_graphs")
+}
+
+enum PrereqKind {
+  PREREQUISITE
+  COREQUISITE
+  BLOCKED_BY
+}
+
+model CoursePrerequisite {
+  id                 String     @id @default(cuid())
+  courseId           String
+  prerequisiteId     String
+  kind               PrereqKind @default(PREREQUISITE)
+  minGradeLetter     String?
+  minGradePoint      Float?
+  isStrict           Boolean    @default(true)
+  rationale          String?
+
+  course             Course     @relation("CoursePrereqOf", fields: [courseId], references: [id], onDelete: Cascade)
+  prerequisite       Course     @relation("CoursePrereqTo", fields: [prerequisiteId], references: [id], onDelete: Cascade)
+
+  @@unique([courseId, prerequisiteId, kind])
+  @@map("course_prerequisites")
+}
+
+// =============================================================================
+// ADMISSION CRM
+// =============================================================================
+
+enum LeadState {
+  INQUIRY
+  TOUR_SCHEDULED
+  TOUR_COMPLETED
+  APPLICATION_SUBMITTED
+  DOCUMENTS_VERIFIED
+  INTERVIEW_SCHEDULED
+  INTERVIEW_COMPLETED
+  OFFER_MADE
+  OFFER_ACCEPTED
+  ENROLLED
+  WAITLISTED
+  REJECTED
+  WITHDREW
+}
+
+enum LeadSource {
+  WEBSITE
+  REFERRAL
+  WALK_IN
+  GOOGLE_AD
+  FACEBOOK_AD
+  INSTAGRAM
+  EDUCATION_FAIR
+  SCHOOL_APP
+  OTHER
+}
+
+model AdmissionLead {
+  id                       String     @id @default(cuid())
+  schoolId                 String
+  ownerUserId              String?
+  leadName                 String
+  guardianName             String
+  phone                    String
+  email                    String?
+  targetGrade              String
+  academicYear             String
+  source                   LeadSource @default(OTHER)
+  campaign                 String?
+  state                    LeadState  @default(INQUIRY)
+  previousState            LeadState?
+  isTerminal               Boolean    @default(false)
+  score                    Int        @default(0)
+  nextAction               String?
+  nextActionDue            DateTime?
+  slaBreached              Boolean    @default(false)
+  previousSchool           String?
+  siblingsAlreadyEnrolled  Int        @default(0)
+  notes                    String?
+  applicationFormUrl       String?
+  idProofUrl               String?
+  reportCardUrl            String?
+  documentsVerified        Boolean    @default(false)
+  interviewAt              DateTime?
+  interviewerId            String?
+  interviewScore           Float?
+  interviewRemarks         String?
+  offerAmount              Decimal?   @db.Decimal(12, 2)
+  offerSentAt              DateTime?
+  offerAcceptedAt          DateTime?
+  rejectionReason          String?
+  enrolledStudentId        String?
+  enrolledAt               DateTime?
+  createdAt                DateTime   @default(now())
+  updatedAt                DateTime   @updatedAt
+
+  school                   School     @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  owner                    User?      @relation(fields: [ownerUserId], references: [id], onDelete: SetNull)
+  activityLog              AdmissionActivity[]
+
+  @@index([schoolId, state])
+  @@index([slaBreached])
+  @@map("admission_leads")
+}
+
+enum ActivityChannel {
+  DESK
+  MOBILE
+  EMAIL
+  CALL
+  WHATSAPP
+  SYSTEM
+}
+
+model AdmissionActivity {
+  id          String          @id @default(cuid())
+  leadId      String
+  actorUserId String?
+  fromState   LeadState?
+  toState     LeadState?
+  channel     ActivityChannel @default(DESK)
+  note        String?
+  createdAt   DateTime        @default(now())
+
+  lead        AdmissionLead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  @@index([leadId, createdAt(sort: Desc)])
+  @@map("admission_activities")
+}
+
+// =============================================================================
+// NOTIFICATIONS (in-app inbox; FCM is the push side)
+// =============================================================================
+
+enum NotificationKind {
+  ATTENDANCE
+  FEE_DUE
+  FEE_PAID
+  GRADE_PUBLISHED
+  TRANSPORT_ALERT
+  DOUBT_NEW
+  DOUBT_RESOLVED
+  ADMISSION_STATE
+  ADMISSION_SLA
+  LESSON_PLAN
+  ANNOUNCEMENT
+  SYSTEM
+}
+
+model Notification {
+  id            String           @id @default(cuid())
+  userId        String
+  kind          NotificationKind
+  title         String
+  body          String?
+  data          Json?
+  readAt        DateTime?
+  createdAt     DateTime         @default(now())
+
+  user          User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([userId, readAt])
+  @@map("notifications")
+}
+
+// =============================================================================
+// AUDIT LOG (cross-cutting)
+// =============================================================================
+
+model AuditEvent {
+  id           String   @id @default(cuid())
+  schoolId     String?
+  actorUserId  String?
+  entity       String
+  entityId     String
+  action       String
+  before       Json?
+  after        Json?
+  ipAddress    String?
+  userAgent    String?
+  createdAt    DateTime @default(now())
+
+  @@index([schoolId, createdAt(sort: Desc)])
+  @@index([entity, entityId])
+  @@map("audit_events")
+}
